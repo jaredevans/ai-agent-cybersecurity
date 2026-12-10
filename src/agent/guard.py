@@ -19,10 +19,9 @@ exec`).
 
 from __future__ import annotations
 
-import re
 import shlex
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, NamedTuple
 from urllib.parse import urlparse
 
 
@@ -72,10 +71,12 @@ _CATASTROPHIC_BINARIES = {
 TIER1: frozenset[str] = frozenset({
     "lsb_release", "uname", "uptime", "cat", "head", "tail", "stat",
     "readlink", "realpath", "id", "who", "w", "last", "getent",
-    "groups", "ps", "df", "du", "lsblk", "findmnt", "blkid", "ls",
+    "groups", "ps", "df", "du", "lsblk", "findmnt", "ls",
     "dpkg-query", "netstat", "lscpu", "lsmod", "lsof",
     "printenv", "free", "vmstat", "grep", "getcap", "aa-status", "lastb",
     "which", "systemd-detect-virt",
+    # NOTE: blkid is NOT here: as root it rewrites its cache file, and -c
+    # points that write anywhere. It is Tier 2 (only `-c /dev/null`).
     # NOTE: sort and uniq are deliberately NOT here — both can write a file
     # (sort -o/--output, uniq's second positional) so they are Tier 2 with a
     # rule that rejects those forms. The tools below have no file-write flag.
@@ -165,6 +166,104 @@ def _catastrophic_reason(command: str, tokens: list[str]) -> str | None:
 # ---------------------------------------------------------------------------
 # Tier 2 rules: allowlist read invocations; deny everything else.
 # ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class _GetoptSpec:
+    """Exact option allowlist for a getopt_long-parsed binary.
+
+    Blocklisting flags of such binaries is unsound: getopt_long accepts any
+    unambiguous prefix of a long option (`--rot` runs `--rotate`) and bundles
+    short flags (`-tK` is `-t -K`, `-tD/x` is `-t -D /x`). So every option
+    must be named here exactly; abbreviations and unknown options are refused.
+
+    short/long:          options that take no value.
+    short_val/long_val:  options with a required value (attached, or the
+                         next token, which getopt consumes unconditionally).
+    short_opt/long_opt:  options with an optional value (attached only; the
+                         next token is never consumed, so it is validated on
+                         its own).
+    """
+    short: str = ""
+    short_val: str = ""
+    short_opt: str = ""
+    long: frozenset[str] = frozenset()
+    long_val: frozenset[str] = frozenset()
+    long_opt: frozenset[str] = frozenset()
+    # Treat `-<digits>` tokens as values, not options (journalctl `-b -1`).
+    numeric_values: bool = False
+
+
+class _Parsed(NamedTuple):
+    error: str | None
+    opts: list[tuple[str, str | None]]
+    positionals: list[str]
+
+
+def _parse_getopt(args: list[str], spec: _GetoptSpec, binary: str) -> _Parsed:
+    """Validate `args` against `spec`, parsing them the way getopt_long does.
+
+    `error` is None when every option is allowlisted. `opts` lists (name,
+    value) pairs spelled `-x` / `--long`; `positionals` are the non-option
+    arguments with option VALUES already consumed, so `positionals[0]` is the
+    real subcommand of a subcommand-style tool (`systemctl -p show stop x`
+    is `stop`, not `show`).
+    """
+    opts: list[tuple[str, str | None]] = []
+    pos: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a == "--":
+            pos.extend(args[i:])  # everything after is positional
+            break
+        if a == "-" or not a.startswith("-"):
+            pos.append(a)
+            continue
+        if spec.numeric_values and a[1:].isdigit():
+            pos.append(a)
+            continue
+        if a.startswith("--"):
+            name, eq, val = a[2:].partition("=")
+            if name in spec.long_val:
+                if not eq:
+                    if i >= len(args):
+                        return _Parsed(f"{binary} --{name} requires a value",
+                                       opts, pos)
+                    val = args[i]
+                    i += 1
+                opts.append((f"--{name}", val))
+            elif name in spec.long_opt:
+                opts.append((f"--{name}", val if eq else None))
+            elif name in spec.long and not eq:
+                opts.append((f"--{name}", None))
+            else:
+                return _Parsed(f"{binary} option '--{name}' is not on the "
+                               "read-only allowlist (exact names only, no "
+                               "abbreviations)", opts, pos)
+            continue
+        # Bundled short options: -abc, -ovalue, -o value.
+        for j, ch in enumerate(a[1:], start=1):
+            rest = a[j + 1:]
+            if ch in spec.short_val:
+                if not rest:
+                    if i >= len(args):
+                        return _Parsed(f"{binary} -{ch} requires a value",
+                                       opts, pos)
+                    rest = args[i]
+                    i += 1
+                opts.append((f"-{ch}", rest))
+                break
+            if ch in spec.short_opt:
+                opts.append((f"-{ch}", rest or None))
+                break
+            if ch in spec.short:
+                opts.append((f"-{ch}", None))
+                continue
+            return _Parsed(f"{binary} option '-{ch}' is not on the read-only "
+                           "allowlist", opts, pos)
+    return _Parsed(None, opts, pos)
+
+
 def _ip_command_verb(args: list[str]) -> str | None:
     non_flags = [a for a in args if not a.startswith("-")]
     # non_flags[0] = object, non_flags[1] = command (if present)
@@ -176,37 +275,82 @@ def _ip_command_verb(args: list[str]) -> str | None:
 def _rule_ip(args: list[str]) -> tuple[bool, str]:
     if "exec" in args:
         return False, "ip exec (namespace command execution) is blocked"
-    if any(a in {"-b", "-batch", "--batch", "-force"} for a in args):
-        return False, "ip -batch (execute commands from a file) is blocked"
+    for a in args:
+        # iproute2 matches global options by PREFIX and strips one leading
+        # '-' from '--x', so -b, -ba, -bat, --ba ... all mean -batch (run ip
+        # commands from a file, or stdin with '-').
+        opt = a[1:] if a.startswith("--") else a
+        if a in {"-force"} or (len(opt) >= 2 and "-batch".startswith(opt)):
+            return False, "ip -batch (execute commands from a file) is blocked"
     verb = _ip_command_verb(args)
     if verb is None or verb in {"show", "list", "get"}:
         return True, ""
     return False, f"ip command '{verb}' is not a read operation"
 
 
+# Listing only. Excluded: every rule/chain/policy/counter mutation, -m/-j
+# (load extensions), -M/--modprobe (runs an arbitrary program as root when a
+# kernel module must be loaded), and -W/--wait-interval (unneeded; its value
+# arity differs across versions, so it could hide the next option).
+_IPTABLES_SPEC = _GetoptSpec(
+    short="LSnvx46hV", short_val="t", short_opt="w",
+    long=frozenset({"list", "list-rules", "numeric", "verbose", "exact",
+                    "line-numbers", "ipv4", "ipv6", "help", "version"}),
+    long_val=frozenset({"table"}),
+    long_opt=frozenset({"wait"}),
+)
+_IPTABLES_ACTIONS = {"-L", "--list", "-S", "--list-rules"}
+
+
 def _rule_iptables(args: list[str]) -> tuple[bool, str]:
-    write = {"-A", "--append", "-I", "--insert", "-D", "--delete", "-R",
-             "--replace", "-F", "--flush", "-X", "--delete-chain", "-N",
-             "--new-chain", "-P", "--policy", "-Z", "--zero", "-E",
-             "--rename-chain"}
-    read = {"-L", "--list", "-S", "--list-rules"}
-    if any(a in write for a in args):
-        return False, "iptables write/flush/policy flag is blocked"
-    if not any(a in read for a in args):
+    err, opts, _pos = _parse_getopt(args, _IPTABLES_SPEC, "iptables")
+    if err:
+        return False, err
+    if not any(name in _IPTABLES_ACTIONS for name, _ in opts):
         return False, "iptables requires a read flag (-L or -S)"
     return True, ""
 
 
+# Output-format options only. Excluded: -f/--file and -i/--interactive (run
+# a script from a file or stdin), -I/--includepath, -D/--define, -c/--check,
+# -o/--optimize, -d/--debug.
+_NFT_SPEC = _GetoptSpec(
+    short="nasjtNSuypTvVh",
+    long=frozenset({"numeric", "handle", "stateless", "json", "terse",
+                    "reversedns", "service", "guid", "numeric-priority",
+                    "numeric-protocol", "numeric-time", "version", "help"}),
+)
+
+
 def _rule_nft(args: list[str]) -> tuple[bool, str]:
-    if "-f" in args or "--file" in args:
-        return False, "nft -f (load ruleset from file) is blocked"
-    if _first_verb(args) == "list":
+    err, _, pos = _parse_getopt(args, _NFT_SPEC, "nft")
+    if err:
+        return False, err
+    if pos and pos[0] == "list":
         return True, ""
     return False, "nft only permits 'list'"
 
 
+# Display options only. Excluded: -H/--host and -M/--machine (operate on a
+# remote host over ssh / a container), and every option that only matters to
+# state-changing verbs. With option VALUES consumed, positionals[0] is the
+# verb systemctl will actually run.
+_SYSTEMCTL_SPEC = _GetoptSpec(
+    short="alqrh", short_val="tpnoP",
+    long=frozenset({"all", "full", "quiet", "recursive", "no-pager",
+                    "no-legend", "plain", "value", "failed", "user",
+                    "system", "reverse", "after", "before",
+                    "with-dependencies", "show-types", "version", "help"}),
+    long_val=frozenset({"type", "state", "property", "lines", "output",
+                        "timestamp", "legend"}),
+)
+
+
 def _rule_systemctl(args: list[str]) -> tuple[bool, str]:
-    verb = _first_verb(args)
+    err, _, pos = _parse_getopt(args, _SYSTEMCTL_SPEC, "systemctl")
+    if err:
+        return False, err
+    verb = pos[0] if pos else None
     if verb is None:
         return True, ""
     if verb in {"status", "show", "cat", "get-default", "help",
@@ -236,34 +380,74 @@ def _rule_ufw(args: list[str]) -> tuple[bool, str]:
     return False, "ufw only permits 'status' / 'show'"
 
 
+# Excluded: -o/-c (override config: cache paths apt then writes, hooks),
+# -t (target release); none is needed for the read verbs.
+_APT_SPEC = _GetoptSpec(
+    short="aqn",
+    long=frozenset({"installed", "upgradable", "all-versions",
+                    "manual-installed", "names-only", "full", "quiet"}),
+)
+
+
 def _rule_apt(args: list[str]) -> tuple[bool, str]:
-    verb = _first_verb(args)
+    err, _, pos = _parse_getopt(args, _APT_SPEC, "apt")
+    if err:
+        return False, err
+    verb = pos[0] if pos else None
     if verb in {"list", "show", "policy", "search", "depends", "rdepends"}:
         return True, ""
     return False, f"apt subcommand '{verb}' is not a read operation"
 
 
 def _rule_snap(args: list[str]) -> tuple[bool, str]:
-    verb = _first_verb(args)
+    # The verb must come first: no global option (or its value) before it.
+    verb = args[0] if args else None
     if verb in {"list", "info", "version", "connections", "changes"}:
         return True, ""
     return False, f"snap subcommand '{verb}' is not a read operation"
 
 
+# Query/display options only (as of systemd 255; every value-taking option
+# here was checked to consume its next token). Excluded: --cursor-file (creates/overwrites
+# FILE), --image/--image-policy (mounts a disk image), and the maintenance
+# verbs (--rotate, --flush, --sync, --vacuum-*, --relinquish-var,
+# --setup-keys/--force/--interval, --update-catalog).
+_JOURNALCTL_SPEC = _GetoptSpec(
+    short="mkrxlafqehN", short_val="MDSUcutpgoF", short_opt="bn",
+    long=frozenset({
+        "system", "user", "merge", "dmesg", "reverse", "show-cursor", "utc",
+        "catalog", "no-hostname", "no-full", "full", "all", "follow",
+        "no-tail", "truncate-newline", "quiet", "no-pager", "pager-end",
+        "help", "version", "fields", "list-boots", "disk-usage", "verify",
+        "header", "list-catalog", "dump-catalog"}),
+    long_val=frozenset({
+        "machine", "directory", "file", "root", "namespace", "since", "until",
+        "cursor", "after-cursor", "unit", "user-unit", "identifier",
+        "priority", "facility", "grep", "output", "output-fields", "field",
+        "verify-key"}),
+    long_opt=frozenset({"boot", "lines", "case-sensitive"}),
+    numeric_values=True,
+)
+
+
 def _rule_journalctl(args: list[str]) -> tuple[bool, str]:
-    write = {"--rotate", "--flush", "--sync", "--relinquish-var",
-             "--smart-relinquish-var", "--setup-keys", "--update-catalog"}
-    for a in args:
-        if a in write or a.startswith("--vacuum-"):
-            return False, f"journalctl maintenance flag '{a}' is blocked"
-    return True, ""
+    err, _, _pos = _parse_getopt(args, _JOURNALCTL_SPEC, "journalctl")
+    return (False, err) if err else (True, "")
+
+
+# Exactly `crontab -l [-u USER]`: a positional (file or '-') installs a new
+# crontab, and -e/-r/-i edit or remove one.
+_CRONTAB_SPEC = _GetoptSpec(short="l", short_val="u")
 
 
 def _rule_crontab(args: list[str]) -> tuple[bool, str]:
-    if "-l" not in args:
+    err, opts, pos = _parse_getopt(args, _CRONTAB_SPEC, "crontab")
+    if err:
+        return False, "crontab edit/remove flag is blocked: " + err
+    if pos:
+        return False, "crontab with a file argument installs it and is blocked"
+    if not any(name == "-l" for name, _ in opts):
         return False, "crontab requires -l (list)"
-    if any(a in {"-e", "-r", "-i"} for a in args):
-        return False, "crontab edit/remove flag is blocked"
     return True, ""
 
 
@@ -276,8 +460,18 @@ def _rule_find(args: list[str]) -> tuple[bool, str]:
     return True, ""
 
 
+# Config dump/test only. Excluded: -E (appends a log file — creates any path
+# as root), -D/-i/-r and anything else that runs the daemon.
+_SSHD_SPEC = _GetoptSpec(short="TtGde46qV", short_val="fCohcp")
+
+
 def _rule_sshd(args: list[str]) -> tuple[bool, str]:
-    if "-T" in args and "-D" not in args:
+    err, opts, pos = _parse_getopt(args, _SSHD_SPEC, "sshd")
+    if err:
+        return False, err
+    if pos:
+        return False, "sshd takes no positional arguments"
+    if any(name == "-T" for name, _ in opts):
         return True, ""
     return False, "sshd only permits -T (config dump)"
 
@@ -288,47 +482,102 @@ def _rule_auditctl(args: list[str]) -> tuple[bool, str]:
     return False, "auditctl only permits -l / -s"
 
 
+# Read options only. Excluded: -C/--clear, -c/--read-clear,
+# -D/--console-off, -E/--console-on, -n/--console-level, -F/--file.
+_DMESG_SPEC = _GetoptSpec(
+    short="HJkPprSuwWxdeTthV", short_val="fls", short_opt="L",
+    long=frozenset({"human", "json", "kernel", "nopager", "force-prefix",
+                    "raw", "noescape", "syslog", "userspace", "follow",
+                    "follow-new", "decode", "show-delta", "reltime", "ctime",
+                    "notime", "help", "version"}),
+    long_val=frozenset({"facility", "level", "buffer-size", "time-format",
+                        "since", "until"}),
+    long_opt=frozenset({"color"}),
+)
+
+
 def _rule_dmesg(args: list[str]) -> tuple[bool, str]:
-    write = {"-C", "--clear", "-c", "--read-clear", "-n", "--console-level",
-             "-D", "--console-off", "-E", "--console-on"}
-    for a in args:
-        if a in write:
-            return False, f"dmesg control flag '{a}' is blocked"
+    err, _, pos = _parse_getopt(args, _DMESG_SPEC, "dmesg")
+    if err:
+        return False, err
+    if pos:
+        return False, "dmesg takes no positional arguments"
     return True, ""
 
 
+_RESOLVECTL_SPEC = _GetoptSpec(
+    short="46h", short_val="iptc",
+    long=frozenset({"no-pager", "help", "version"}),
+    long_val=frozenset({"interface", "protocol", "type", "class", "legend",
+                        "json", "cname", "search", "validate", "synthesize",
+                        "cache", "zone", "trust-anchor", "network",
+                        "stale-data", "relax-single-label", "service-address",
+                        "service-txt"}),
+)
+
+
 def _rule_resolvectl(args: list[str]) -> tuple[bool, str]:
-    verb = _first_verb(args)
+    err, _, pos = _parse_getopt(args, _RESOLVECTL_SPEC, "resolvectl")
+    if err:
+        return False, err
+    verb = pos[0] if pos else None
     if verb is None or verb in {"status", "query", "statistics"}:
         return True, ""
     return False, f"resolvectl subcommand '{verb}' is not a read operation"
 
 
+# Excluded: -H/--host, -M/--machine (remote/container targets).
+_HOSTNAMECTL_SPEC = _GetoptSpec(
+    short="h",
+    long=frozenset({"no-ask-password", "static", "transient", "pretty",
+                    "help", "version"}),
+    long_val=frozenset({"json"}),
+)
+
+
 def _rule_hostnamectl(args: list[str]) -> tuple[bool, str]:
-    verb = _first_verb(args)
+    err, _, pos = _parse_getopt(args, _HOSTNAMECTL_SPEC, "hostnamectl")
+    if err:
+        return False, err
+    verb = pos[0] if pos else None
     if verb is None or verb == "status":
         return True, ""
     return False, f"hostnamectl subcommand '{verb}' is not a read operation"
 
 
-_DATE_CLOCK_ARG = re.compile(r"^[0-9]{8,}(\.[0-9]{2})?$")
+# Display options only. Excluded: -s/--set. A positional must be a +FORMAT;
+# any other positional (MMDDhhmm...) sets the clock.
+_DATE_SPEC = _GetoptSpec(
+    short="Ru", short_val="dfr", short_opt="I",
+    long=frozenset({"rfc-email", "utc", "universal", "debug", "resolution",
+                    "help", "version"}),
+    long_val=frozenset({"date", "file", "reference", "rfc-3339"}),
+    long_opt=frozenset({"iso-8601"}),
+)
 
 
 def _rule_date(args: list[str]) -> tuple[bool, str]:
-    for a in args:
-        if a in {"-s", "--set"} or a.startswith("--set="):
-            return False, "date --set (clock change) is blocked"
-        if not a.startswith(("-", "+")) and _DATE_CLOCK_ARG.match(a):
+    err, _, pos = _parse_getopt(args, _DATE_SPEC, "date")
+    if err:
+        return False, err
+    for a in pos:
+        if not a.startswith("+"):
             return False, "date positional clock-set argument is blocked"
     return True, ""
 
 
+# Display options only. Excluded: -s/--set, -d/--delete, -f/--file,
+# -D/--use-device.
+_ARP_SPEC = _GetoptSpec(
+    short="aenvhV", short_val="AHipt",
+    long=frozenset({"verbose", "numeric", "help", "version"}),
+    long_val=frozenset({"device", "protocol"}),
+)
+
+
 def _rule_arp(args: list[str]) -> tuple[bool, str]:
-    write = {"-s", "--set", "-d", "--delete", "-f", "--file"}
-    for a in args:
-        if a in write:
-            return False, f"arp modify flag '{a}' is blocked"
-    return True, ""
+    err, _, _pos = _parse_getopt(args, _ARP_SPEC, "arp")
+    return (False, err) if err else (True, "")
 
 
 def _rule_mount(args: list[str]) -> tuple[bool, str]:
@@ -352,40 +601,123 @@ def _rule_dpkg(args: list[str]) -> tuple[bool, str]:
     return False, "dpkg requires a read operation (-l, -L, -s, -S, ...)"
 
 
+# Excluded: -C/--compile (writes a .mgc), -p/--preserve-date (rewrites
+# timestamps), -S/--no-sandbox.
+_FILE_SPEC = _GetoptSpec(
+    short="vzZbcikLlhnN0rsd", short_val="meFfP",
+    long=frozenset({"help", "version", "uncompress", "uncompress-noreport",
+                    "brief", "checking-printout", "mime", "apple",
+                    "extension", "mime-type", "mime-encoding", "keep-going",
+                    "list", "dereference", "no-dereference", "no-buffer",
+                    "no-pad", "print0", "raw", "special-files", "debug"}),
+    long_val=frozenset({"magic-file", "exclude", "exclude-quiet",
+                        "files-from", "separator", "parameter"}),
+)
+
+
 def _rule_file(args: list[str]) -> tuple[bool, str]:
-    if "-C" in args or "--compile" in args:
-        return False, "file --compile writes a magic database and is blocked"
-    return True, ""
+    err, _, _pos = _parse_getopt(args, _FILE_SPEC, "file")
+    return (False, err) if err else (True, "")
+
+
+# Exactly `chage -l [-i] USER`; every other option rewrites password aging.
+_CHAGE_SPEC = _GetoptSpec(short="li", long=frozenset({"list", "iso8601"}))
 
 
 def _rule_chage(args: list[str]) -> tuple[bool, str]:
-    write = {"-d", "--lastday", "-E", "--expiredate", "-m", "--mindays",
-             "-M", "--maxdays", "-W", "--warndays", "-I", "--inactive"}
-    for a in args:
-        if a in write or (a.startswith("--") and a.split("=", 1)[0] in write):
-            return False, "chage write flag is blocked"
-    if "-l" in args or "--list" in args:
-        return True, ""
-    return False, "chage requires -l (list); other forms modify password aging"
+    err, opts, pos = _parse_getopt(args, _CHAGE_SPEC, "chage")
+    if err:
+        return False, "chage write flag is blocked: " + err
+    if len(pos) > 1:
+        return False, "chage takes at most one user"
+    if not any(name in ("-l", "--list") for name, _ in opts):
+        return False, ("chage requires -l (list); other forms modify "
+                       "password aging")
+    return True, ""
+
+
+# Display options only. Excluded: -K/--kill (destroys sockets), -D/--diag
+# (writes FILE), -F/--filter (reads an arbitrary FILE). Filter expressions
+# (`state established`, `sport = :22`) are positionals and stay allowed.
+_SS_SPEC = _GetoptSpec(
+    short="hVnraloempTisbEZz460tMSudwxHO", short_val="NfA",
+    long=frozenset({
+        "help", "version", "numeric", "resolve", "all", "listening",
+        "options", "extended", "memory", "processes", "threads", "info",
+        "tipcinfo", "summary", "tos", "cgroup", "bpf", "events", "context",
+        "contexts", "ipv4", "ipv6", "packet", "tcp", "mptcp", "sctp", "udp",
+        "dccp", "raw", "unix", "tipc", "vsock", "xdp", "no-header",
+        "oneline", "inet-sockopt"}),
+    long_val=frozenset({"net", "family", "query", "socket"}),
+)
 
 
 def _rule_ss(args: list[str]) -> tuple[bool, str]:
-    if any(a in {"-K", "--kill"} for a in args):
-        return False, "ss -K (destroy matching sockets) is blocked"
+    err, _, _pos = _parse_getopt(args, _SS_SPEC, "ss")
+    return (False, err) if err else (True, "")
+
+
+# blkid moved out of Tier 1: as root it rewrites its cache file, and
+# -c/--cache-file points that write at any path. Only `-c /dev/null` (the
+# documented "no cache" form) is allowed; -g/--garbage-collect is excluded.
+_BLKID_SPEC = _GetoptSpec(
+    short="dklpiDhV", short_val="cosStLUHOun",
+    long=frozenset({"no-encoding", "list-filesystems", "list-one", "probe",
+                    "info", "no-part-details", "help", "version"}),
+    long_val=frozenset({"cache-file", "output", "match-tag", "match-token",
+                        "label", "uuid", "hint", "size", "offset", "usages",
+                        "match-types"}),
+)
+
+
+def _rule_blkid(args: list[str]) -> tuple[bool, str]:
+    err, opts, _pos = _parse_getopt(args, _BLKID_SPEC, "blkid")
+    if err:
+        return False, err
+    for name, val in opts:
+        if name in ("-c", "--cache-file") and val != "/dev/null":
+            return False, ("blkid -c/--cache-file is allowed only as "
+                           "'-c /dev/null' (blkid rewrites the cache file)")
     return True, ""
+
+
+# Excluded: -C/--clear, -S/--set (modify records), -R/--root (chroot).
+_LASTLOG_SPEC = _GetoptSpec(
+    short="h", short_val="btu",
+    long=frozenset({"help"}),
+    long_val=frozenset({"before", "time", "user"}),
+)
 
 
 def _rule_lastlog(args: list[str]) -> tuple[bool, str]:
-    if any(a in {"-C", "--clear", "-S", "--set"} for a in args):
-        return False, "lastlog -C/-S (modify login records) is blocked"
+    err, _, pos = _parse_getopt(args, _LASTLOG_SPEC, "lastlog")
+    if err:
+        return False, err
+    if pos:
+        return False, "lastlog takes no positional arguments"
     return True, ""
+
+
+# Excluded: -c/-o (config overrides), -t (target release), -p/-s (name the
+# package/source cache file apt-cache regenerates as root).
+_APT_CACHE_SPEC = _GetoptSpec(
+    short="nfiaq",
+    long=frozenset({"names-only", "full", "important", "all-versions",
+                    "no-all-versions", "installed", "recurse",
+                    "no-pre-depends", "no-depends", "no-recommends",
+                    "no-suggests", "no-conflicts", "no-breaks", "no-replaces",
+                    "no-enhances", "quiet"}),
+)
 
 
 def _rule_apt_cache(args: list[str]) -> tuple[bool, str]:
     read = {"showpkg", "showsrc", "stats", "dump", "dumpavail", "unmet",
             "search", "show", "depends", "rdepends", "pkgnames", "dotty",
             "xvcg", "policy", "madison"}
-    verb = _first_verb(args)
+    err, _, pos = _parse_getopt(args, _APT_CACHE_SPEC, "apt-cache")
+    if err:
+        return False, err
+    verb = pos[0] if pos else None
     if verb is None or verb in read:
         return True, ""
     return False, f"apt-cache subcommand '{verb}' is not a read operation"
@@ -415,15 +747,22 @@ _DOCKER_DANGER_PREFIXES = ("-H", "--host", "-c", "--context", "--config",
                            "--tls")
 
 
+# Display options only. Excluded: -b/--boot, -F/--file (set the name), and
+# any positional (sets the name).
+_HOSTNAME_SPEC = _GetoptSpec(
+    short="aAdfiIsyhVv",
+    long=frozenset({"alias", "all-fqdns", "domain", "fqdn", "long",
+                    "ip-address", "all-ip-addresses", "short", "yp", "nis",
+                    "help", "version", "verbose"}),
+)
+
+
 def _rule_hostname(args: list[str]) -> tuple[bool, str]:
-    """Allow read forms (bare, -I/-f/-A/-s/-d/...); block name-setting forms,
-    including attached/`=` variants (`-F/etc/hostname`, `--file=...`)."""
-    write = {"-b", "--boot", "-F", "--file"}
-    for a in args:
-        if a.split("=", 1)[0] in write or a.startswith(("-F", "--file")):
-            return False, "hostname name-setting form is blocked"
-        if not a.startswith("-"):
-            return False, "hostname with an argument sets the name and is blocked"
+    err, _, pos = _parse_getopt(args, _HOSTNAME_SPEC, "hostname")
+    if err:
+        return False, "hostname name-setting form is blocked: " + err
+    if pos:
+        return False, "hostname with an argument sets the name and is blocked"
     return True, ""
 
 
@@ -431,14 +770,19 @@ def _rule_docker(args: list[str]) -> tuple[bool, str]:
     for a in args:
         if a.startswith(_DOCKER_DANGER_PREFIXES):
             return False, "docker daemon/context/TLS flags are blocked"
-    non_flags = [a for a in args if not a.startswith("-")]
-    if not non_flags:
-        return False, "docker requires a read subcommand"
-    verb = non_flags[0]
+    if args in (["--version"], ["-v"]):
+        return True, ""
+    # The subcommand must be the first token: a global option before it may
+    # take a value (`docker -l info run ...`: `info` is the --log-level), so
+    # the first non-flag token is not necessarily the subcommand.
+    if not args or args[0].startswith("-"):
+        return False, ("docker requires a read subcommand first "
+                       "(no global options)")
+    verb = args[0]
     if verb in _DOCKER_READ_TOP:
         return True, ""
     if verb in _DOCKER_GROUPS:
-        sub = non_flags[1] if len(non_flags) > 1 else None
+        sub = args[1] if len(args) > 1 else None
         if sub in _DOCKER_GROUP_READ:
             return True, ""
         return False, f"docker {verb} '{sub}' is not a read operation"
@@ -532,24 +876,46 @@ def _rule_curl(args: list[str],
 
 
 def _rule_nginx(args: list[str]) -> tuple[bool, str]:
-    # -s sends a control signal (stop/quit/reload/reopen); bare nginx starts it.
-    if "-s" in args:
-        return False, "nginx -s (signal) is blocked"
-    if any(a in {"-T", "-t", "-v", "-V"} for a in args):
+    # nginx parses each argument character by character, and -c/-e/-g/-p/-s
+    # take a value attached or as the next argument. Allow only clusters of
+    # the no-value flags; -e (creates the error log), -s (signals), -c/-g/-p
+    # (alternate config / directives / prefix) are all refused.
+    seen: set[str] = set()
+    for a in args:
+        if not a.startswith("-") or len(a) < 2:
+            return False, f"nginx argument '{a}' is not allowed"
+        for ch in a[1:]:
+            if ch not in "?hvVtTq":
+                return False, f"nginx option '-{ch}' is not allowed"
+            seen.add(ch)
+    if seen & set("tTvV"):
         return True, ""
     return False, "nginx requires -T/-t/-v/-V (dump/test config or version)"
 
 
 def _rule_apache2ctl(args: list[str]) -> tuple[bool, str]:
-    # -D is a "define startup parameter" flag (bare -D starts the server), NOT a
-    # read action; -S/-M already cover the dump use cases.
-    if any(a in {"-t", "-S", "-M", "-V", "-v", "-l", "-L"} for a in args):
-        # -k start/stop/... is control; -t/-S/-M/... are read/test.
-        if "-k" in args:
-            return False, "apache2ctl -k (start/stop/restart) is blocked"
+    # apache2ctl passes options to apache2 (apr_getopt: bundling, attached
+    # values). Allow only the read/test flags plus -D NAME; refuse -k
+    # (control, incl. attached -kstop), -E (startup log file), -C/-c/-f/-d
+    # (config injection), -X (runs the server), and anything unknown.
+    if len(args) == 1 and args[0] in {"configtest", "status", "fullstatus"}:
         return True, ""
-    verb = _first_verb(args)
-    if verb in {"configtest", "status", "fullstatus"}:
+    seen: set[str] = set()
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if not a.startswith("-") or len(a) < 2:
+            return False, f"apache2ctl argument '{a}' is not allowed"
+        for j, ch in enumerate(a[1:], start=1):
+            if ch == "D":
+                if not a[j + 1:]:
+                    i += 1  # value is the next token
+                break
+            if ch not in "tSMvVlLhT":
+                return False, f"apache2ctl option '-{ch}' is not allowed"
+            seen.add(ch)
+    if seen & set("tSMvVlL"):
         return True, ""
     return False, "apache2ctl only permits config-test/status/version reads"
 
@@ -557,20 +923,26 @@ def _rule_apache2ctl(args: list[str]) -> tuple[bool, str]:
 def _rule_pm2(args: list[str]) -> tuple[bool, str]:
     read = {"list", "ls", "l", "jlist", "prettylist", "status", "show",
             "describe", "info", "id", "monit", "logs", "report", "prometheus"}
-    verb = _first_verb(args)
+    # The verb must come first: a leading option may take a value that
+    # would otherwise be read as the verb (`pm2 --name list start x`).
+    verb = args[0] if args else None
     if verb in read:
         return True, ""
     return False, f"pm2 subcommand '{verb}' is not a read operation"
 
 
+# Exactly `passwd -S [-a] [USER]`; every other option changes the account.
+_PASSWD_SPEC = _GetoptSpec(short="Sa", long=frozenset({"status", "all"}))
+
+
 def _rule_passwd(args: list[str]) -> tuple[bool, str]:
-    if not any(a in {"-S", "--status"} for a in args):
+    err, opts, pos = _parse_getopt(args, _PASSWD_SPEC, "passwd")
+    if err:
+        return False, "passwd write flag is blocked: " + err
+    if len(pos) > 1:
+        return False, "passwd takes at most one user"
+    if not any(name in ("-S", "--status") for name, _ in opts):
         return False, "passwd only permits -S (status)"
-    write = {"-d", "--delete", "-l", "--lock", "-u", "--unlock", "-e",
-             "--expire", "-x", "--maximum", "-n", "--minimum", "-w",
-             "--warning", "-i", "--inactive"}
-    if any(a in write for a in args):
-        return False, "passwd write flag is blocked"
     return True, ""
 
 
@@ -662,20 +1034,25 @@ def _rule_openssl(args: list[str]) -> tuple[bool, str]:
     return True, ""
 
 
+# Read options only. Excluded: -e (edit), -# (comment out), -X (remove),
+# -M/-F/-P (master.cf entries/fields/params), -o/-t/-T/-b. A `name=value`
+# argument is an edit in every mode.
+_POSTCONF_SPEC = _GetoptSpec(short="aAdfhHnpxlmv", short_val="cC")
+
+
 def _rule_postconf(args: list[str]) -> tuple[bool, str]:
-    # Write flags: -e (edit), -# (comment out), -X (remove parameter),
-    # -M/-F (edit master.cf). -X takes bare parameter names (no '='), so it
-    # must be listed explicitly rather than relying on the '=' check.
-    write = {"-e", "-#", "-M", "-F", "-X"}
-    for a in args:
-        if (a in write or a.startswith("-e") or a.startswith("-#")
-                or a.startswith("-X") or "=" in a):
-            return False, "postconf configuration edit is blocked"
+    if any("=" in a for a in args):
+        return False, "postconf configuration edit is blocked"
+    err, _, _pos = _parse_getopt(args, _POSTCONF_SPEC, "postconf")
+    if err:
+        return False, "postconf configuration edit is blocked: " + err
     return True, ""
 
 
 def _rule_fail2ban_client(args: list[str]) -> tuple[bool, str]:
-    verb = _first_verb(args)
+    # The verb must come first: -c/-s/-p take a value that would otherwise
+    # be read as the verb (`fail2ban-client -c status reload`).
+    verb = args[0] if args else None
     if verb == "status":
         return True, ""
     return False, f"fail2ban-client subcommand '{verb}' is not a read operation (only 'status' is permitted)"
@@ -710,11 +1087,15 @@ def _rule_uniq(args: list[str]) -> tuple[bool, str]:
     form. Values consumed by -f/-s/-w are not counted as positionals."""
     positionals = 0
     expect_value = False
+    end_of_opts = False
     for a in args:
         if expect_value:
             expect_value = False
             continue
-        if a.startswith("-") and a != "-":
+        if a == "--" and not end_of_opts:
+            end_of_opts = True  # every later token is a file, even "-f"
+            continue
+        if a.startswith("-") and a != "-" and not end_of_opts:
             if a in _UNIQ_VALUE_FLAGS:
                 expect_value = True
             continue
@@ -825,6 +1206,16 @@ def _rule_psql(args: list[str]) -> tuple[bool, str]:
             i += 1
             continue
         if name in _PSQL_VALUE:
+            val = a.split("=", 1)[1] if "=" in a else (
+                args[i + 1] if i + 1 < len(args) else "")
+            # psql treats a dbname containing '=' or a postgres[ql]:// URI as
+            # a full conninfo string (host=, hostaddr=, service=, ...), which
+            # would bypass the -h loopback check above.
+            if name in ("-d", "--dbname") and (
+                    "=" in val or val.startswith(("postgresql://",
+                                                  "postgres://"))):
+                return False, ("psql -d/--dbname must be a plain database "
+                               "name, not a conninfo string or URI")
             i += 1 if "=" in a else 2
             continue
         return False, (f"psql flag '{a}' is not allowed (no arbitrary SQL; "
@@ -847,6 +1238,7 @@ TIER2_RULES: dict[str, Callable[[list[str]], tuple[bool, str]]] = {
     "ip": _rule_ip,
     "chage": _rule_chage,
     "ss": _rule_ss,
+    "blkid": _rule_blkid,
     "lastlog": _rule_lastlog,
     "docker": _rule_docker,
     "hostname": _rule_hostname,

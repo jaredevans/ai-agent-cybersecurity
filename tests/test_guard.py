@@ -960,3 +960,248 @@ def test_openssl_unknown_flags_rejected(cmd):
     assert r.allowed is False, f"{cmd!r} unexpectedly allowed"
     assert r.severity == "write"
     assert r.argv == []
+
+
+# --- getopt-style allowlists: journalctl / ss / iptables / blkid / psql -----
+# Each "live" case below was reproduced as root on a disposable Ubuntu 24.04
+# VM: the command wrote a file it was pointed at, ran a program, or opened a
+# connection to a non-loopback host. Flag blocklists also missed getopt's
+# abbreviated long options (`--rot` == `--rotate`) and bundled short flags
+# (`-tK` == `-t -K`), so these tools now use exact option allowlists.
+
+@pytest.mark.parametrize("cmd", [
+    # journalctl: --cursor-file creates/overwrites FILE with a cursor (live).
+    "sudo journalctl -n 1 --cursor-file=/etc/sudoers",
+    "journalctl --cursor-file /etc/nologin",
+    "journalctl --cursor-f=/etc/nologin",             # abbreviation (live)
+    "journalctl --rot",                               # == --rotate (live)
+    "journalctl --flu",                               # == --flush
+    "journalctl --vacuum-time=1s",
+    "journalctl --image=/tmp/disk.img",               # mounts an image
+    "journalctl -n1 --sync",
+    # ss: -D/--diag writes FILE (live); -K kills sockets; -F reads a file.
+    "sudo ss -t -D /etc/sudoers",
+    "ss --diag=/etc/sudoers",
+    "ss --dia=/etc/sudoers",                          # abbreviation
+    "ss -tD/etc/sudoers",                             # bundled short flags
+    "ss -tK state established",                       # bundled -K
+    "ss --kil state established",                     # abbreviation of --kill
+    "ss -F /etc/shadow",
+    # blkid: -c names a cache file blkid rewrites as root (live).
+    "sudo blkid -c /etc/sudoers",
+    "blkid --cache-file=/etc/sudoers",
+    "blkid --cache /etc/sudoers",                     # abbreviation
+    "blkid -pc/etc/sudoers",                          # bundled
+    "blkid -g",                                       # rewrites the cache
+    # iptables: --modprobe/-M runs PROGRAM as root (live, legacy backend).
+    "sudo iptables -L --modprobe=/usr/sbin/reboot",
+    "ip6tables -L --modprobe=/tmp/x",
+    "iptables -L --mod=/tmp/x",                       # abbreviation
+    "iptables -L -M /tmp/x",
+    "iptables -L --fl",                               # == --flush
+    "iptables -L -nZ",                                # bundled --zero
+    "iptables -L -m comment",                         # loads an extension
+    # -W/--wait-interval arity varies by iptables version; if one treats the
+    # value as optional, the guard must not let it hide the next option.
+    "sudo iptables -L -W --modprobe=/tmp/x",
+    "iptables -L --wait-interval --modprobe=/tmp/x",
+    "iptables -L -W -Z",
+    # journalctl options not present on systemd 255 (arity unverified).
+    "journalctl --invocation=1",
+    "journalctl --exclude-identifier=x",
+    # psql: -d takes a conninfo string/URI, bypassing the -h loopback check
+    # (live: startup packet sent to a non-loopback listener).
+    "psql -l -d host=example.com",
+    "psql -l --dbname=host=example.com",
+    "psql -l -d 'host=10.0.0.5 port=5432'",
+    "psql -l -d postgresql://example.com/db",
+    "psql -l -d postgres://example.com",
+    "psql -l -d service=evil",
+])
+def test_getopt_write_exec_egress_blocked(cmd):
+    r = check_command(cmd)
+    assert r.allowed is False, f"{cmd!r} unexpectedly allowed"
+    assert r.severity == "write", f"{cmd!r} -> {r.severity}"
+    assert r.argv == []
+
+
+@pytest.mark.parametrize("cmd", [
+    "journalctl -u ssh --no-pager",
+    "journalctl -xe",
+    "journalctl -b -1 -u ssh",
+    "journalctl -b",
+    "journalctl -ussh -n 50 -p err",
+    "journalctl -n5 -o json",
+    "journalctl --since today --until now",
+    "journalctl --since='1 hour ago' --no-pager",
+    "journalctl --list-boots",
+    "journalctl --disk-usage",
+    "journalctl _SYSTEMD_UNIT=ssh.service",
+    "journalctl -k --no-pager -q",
+    "sudo journalctl -g Failed -r",
+    "ss -tulpn",
+    "ss -tan state established",
+    "ss -lnt sport = :22",
+    "ss -A tcp",
+    "ss --family=inet -n",
+    "ss -H -O -s",
+    "blkid",
+    "blkid -c /dev/null",
+    "blkid -o value -s UUID /dev/sda1",
+    "sudo blkid -p -o export /dev/vda1",
+    "blkid --probe --match-types=ext4",
+    "iptables -L -n -v --line-numbers",
+    "iptables -t nat -L",
+    "iptables -nvL INPUT",
+    "iptables --list-rules",
+    "iptables -w 5 -S",
+    "ip6tables -S",
+    "sudo iptables -L -n -x --table=mangle",
+    "psql -l -d template1",
+    "psql -l --dbname=postgres",
+])
+def test_getopt_read_invocations_allowed(cmd):
+    r = check_command(cmd)
+    assert r.allowed is True, f"{cmd!r}: {r.reason}"
+    assert r.severity == ""
+
+
+def test_iptables_still_requires_a_list_action():
+    assert check_command("iptables -n -v").allowed is False
+    assert check_command("iptables -t nat").allowed is False
+
+
+# --- round 2: remaining blocklist / first-word-verb rules ------------------
+# "live" = reproduced as root on the disposable VM. The first-word-verb bug:
+# rules took the first non-flag token as the subcommand, but an option's
+# VALUE is a non-flag token too, so `systemctl -p show stop cron` looked like
+# `show` to the guard while systemctl ran `stop` (live: cron stopped).
+
+@pytest.mark.parametrize("cmd", [
+    # ip: -batch is matched by prefix (and --x == -x) (live: -bat ran a file).
+    "ip -bat /tmp/b", "ip -ba /tmp/b", "ip --ba /tmp/b", "ip -batc -",
+    # nft: file/stdin script modes and include/define.
+    "nft --file=/tmp/r list ruleset", "nft -i list ruleset",
+    "nft -I /tmp list ruleset", "nft -D x=1 list ruleset",
+    # systemctl: option value read as the verb (live), remote/machine targets.
+    "systemctl -p show stop cron", "systemctl --property show stop cron",
+    "systemctl -t status stop cron", "systemctl -H evil.example status",
+    "systemctl status -H evil.example", "systemctl --ho=evil status",
+    "systemctl -M x status",
+    # apt / apt-cache: value options before the verb, config/cache overrides.
+    "apt -t list install sl", "apt -o list install sl", "apt -c list install sl",
+    "apt list -o Dir::Cache::pkgcache=/etc/sudoers",
+    "apt-cache -t stats gencaches", "apt-cache -p /etc/sudoers stats",
+    "apt-cache -o Dir::Cache=/x stats",
+    # resolvectl / hostnamectl: option value read as the verb; remote host.
+    "resolvectl -i status dns lo 192.0.2.1", "resolvectl -p status flush-caches",
+    "hostnamectl -H status set-hostname pwned", "hostnamectl -H evil status",
+    "hostnamectl -M x status",
+    # docker: --log-level value read as the verb (live: root container ran).
+    "docker -l info run --rm alpine id",
+    "docker --log-level info run --rm alpine id",
+    "docker -linfo run --rm alpine id",
+    "docker --log-level=info run --rm alpine id",
+    # fail2ban-client / pm2 / snap: leading value options.
+    "fail2ban-client -c status reload", "fail2ban-client -s status stop",
+    "pm2 --name list start x", "pm2 -n list start x",
+    "snap --channel list install x",
+    # sshd: -E creates/appends a log file (live); -D runs the daemon.
+    "sshd -T -E /etc/nologin", "sshd -T -E/etc/nologin", "sshd -TE /etc/nologin",
+    "sshd -T -dD",
+    # dmesg: clear / console control via bundling, abbreviation, attached
+    # value (live: buffer cleared, console level changed).
+    "dmesg -Tc", "dmesg -TC", "dmesg --clea", "dmesg --read-c",
+    "dmesg --console-level=1", "dmesg -n1", "dmesg -TD", "dmesg --console-of",
+    # arp: set/delete/file via bundling and abbreviation (live).
+    "arp -ns 10.0.0.9 aa:bb:cc:dd:ee:ff", "arp --se 10.0.0.9 aa:bb:cc:dd:ee:ff",
+    "arp -nd 10.0.0.9", "arp --del 10.0.0.9", "arp -nf /etc/ethers",
+    "arp --fi /etc/ethers",
+    # date: attached / abbreviated / bundled --set (live: clock changed).
+    "date -s2020-01-01", "date --se=2020-01-01", "date -us 2020-01-01",
+    "date -Rs 2020-01-01",
+    # lastlog: bundled / abbreviated clear & set, chroot.
+    "lastlog -Cu nobody", "lastlog --cle -u nobody", "lastlog -Su nobody",
+    "lastlog -u nobody -S", "lastlog -R /tmp -u nobody",
+    # hostname: abbreviated --file (live: hostname changed), --boot.
+    "hostname --fil=/etc/os-release", "hostname --fi /etc/os-release",
+    "hostname --bo", "hostname -sF/etc/os-release",
+    # file: bundled / abbreviated --compile (live: wrote .mgc), -p, -S.
+    "file -Cm /tmp/magic", "file --comp -m /tmp/magic",
+    "file --compile -m /tmp/magic", "file -p /etc/passwd", "file -S /tmp/x",
+    # nginx: -e creates the error log (live); -c/-g/-p/-s attached forms.
+    "nginx -t -e /etc/nologin", "nginx -te/etc/nologin",
+    "nginx -t -c /tmp/evil.conf", "nginx -t -g x", "nginx -t -p /etc/",
+    "nginx -T -sstop",
+    # apache2ctl: attached -k, -E log file, -C/-c/-f config injection, -X.
+    "apache2ctl -S -kstop", "apache2ctl -t -E /etc/nologin",
+    "apache2ctl -t -C 'LoadModule x /tmp/x.so'", "apache2ctl -t -f /tmp/e.conf",
+    "apache2ctl -tX",
+    # postconf: bundled -X / -# edits.
+    "postconf -nX mydestination", "postconf -n# mydestination",
+    # uniq: after `--`, -f/-w are positionals (live: second one was written).
+    "uniq -- -f /tmp/out", "uniq -c -- -w /tmp/out",
+])
+def test_round2_write_exec_blocked(cmd):
+    r = check_command(cmd)
+    assert r.allowed is False, f"{cmd!r} unexpectedly allowed"
+    assert r.severity == "write", f"{cmd!r} -> {r.severity}"
+    assert r.argv == []
+
+
+@pytest.mark.parametrize("cmd", [
+    "ip -br addr", "ip -4 -o addr show", "ip -j route", "ip -s -s link",
+    "nft -a list ruleset", "nft -j list ruleset",
+    "systemctl status ssh --no-pager", "systemctl --no-pager -l status ssh",
+    "systemctl list-units --type=service --state=running",
+    "systemctl list-unit-files --state=enabled", "systemctl show sshd -p ExecStart",
+    "systemctl show -p ActiveState sshd", "systemctl is-active --quiet ssh",
+    "systemctl list-timers --all",
+    "apt list --installed", "apt list --upgradable", "apt show nginx",
+    "apt-cache policy nginx", "apt-cache search --names-only ssh",
+    "resolvectl status", "resolvectl query example.com",
+    "hostnamectl", "hostnamectl status",
+    "docker ps -a", "docker --version", "docker container ls",
+    "docker inspect --format x y", "docker logs --tail 50 web",
+    "fail2ban-client status sshd", "pm2 jlist", "snap list --all",
+    "sshd -T", "sshd -T -C user=root,host=x,addr=1.2.3.4",
+    "sshd -T -f /etc/ssh/sshd_config",
+    "dmesg -T", "dmesg -T --level=err,warn", "dmesg -H -P", "dmesg -xT",
+    "arp -a", "arp -an", "arp -n -i eth0",
+    "date", "date -u -R", "date --iso-8601=seconds", "date -Iseconds",
+    "date -d '2 days ago' +%F",
+    "lastlog", "lastlog -t 7", "lastlog -u root",
+    "hostname -I", "hostname -f", "hostname --all-ip-addresses", "hostname -y",
+    "file -b --mime-type /bin/ls", "file -L /bin/sh",
+    "nginx -tq", "apache2ctl configtest", "apache2ctl -tS",
+    "postconf -nf",
+    "uniq -- /etc/hostname",
+])
+def test_round2_read_invocations_allowed(cmd):
+    r = check_command(cmd)
+    assert r.allowed is True, f"{cmd!r}: {r.reason}"
+    assert r.severity == ""
+
+
+# crontab / passwd / chage: these extra-flag forms are refused today by the
+# tools' own conflict checks (verified on the VM), but that is version-
+# dependent; the guard now enforces exact read forms itself.
+@pytest.mark.parametrize("cmd", [
+    "crontab -l -ir", "crontab -l /tmp/x", "crontab -l -", "crontab -lr",
+    "passwd -S -dl nobody", "passwd -S --del nobody", "passwd -S -l nobody",
+    "chage -l -E0 nobody", "chage -l --exp=0 nobody", "chage -l -I0 nobody",
+])
+def test_tool_conflict_forms_blocked_by_guard(cmd):
+    r = check_command(cmd)
+    assert r.allowed is False, f"{cmd!r} unexpectedly allowed"
+    assert r.severity == "write"
+
+
+@pytest.mark.parametrize("cmd", [
+    "crontab -l -u www-data", "crontab -u root -l",
+    "passwd -S -a", "passwd -Sa",
+    "chage -l -i root",
+])
+def test_tool_read_forms_allowed(cmd):
+    r = check_command(cmd)
+    assert r.allowed is True, f"{cmd!r}: {r.reason}"
